@@ -682,7 +682,37 @@ export async function deleteVehicle(vehicleNumber: string) {
 
     // 회사 전용 테이블을 대상으로 삭제 (차량번호로 식별)
     const tableName = getTableName("vehicles", companyCode)
-    const { error } = await supabase.schema("drivermgm").from(tableName).delete().eq("vehicle_number", vehicleNumber)
+    const inspectionTable = getTableName("inspection_history", companyCode)
+
+    const { data: existing, error: findError } = await supabase
+      .schema("drivermgm")
+      .from(tableName)
+      .select("id")
+      .eq("vehicle_number", vehicleNumber)
+      .maybeSingle()
+
+    if (findError) {
+      console.error("[v0] Error finding vehicle before delete:", findError)
+      return { success: false, error: "차량 삭제 중 오류가 발생했습니다." }
+    }
+
+    if (!existing) {
+      return { success: false, error: "삭제할 차량을 찾을 수 없습니다." }
+    }
+
+    // 차량만 지우면 정기검사 이력이 남아 알람이 계속 발송된다.
+    const { error: inspectionDeleteError } = await supabase
+      .schema("drivermgm")
+      .from(inspectionTable)
+      .delete()
+      .eq("vehicle_id", existing.id)
+
+    if (inspectionDeleteError) {
+      console.error("[v0] Error deleting inspection history:", inspectionDeleteError)
+      return { success: false, error: "정기검사 이력 삭제 중 오류가 발생했습니다. 차량은 삭제되지 않았습니다." }
+    }
+
+    const { error } = await supabase.schema("drivermgm").from(tableName).delete().eq("id", existing.id)
 
     if (error) {
       console.error("[v0] Error deleting vehicle:", error)

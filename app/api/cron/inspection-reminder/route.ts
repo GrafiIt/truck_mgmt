@@ -24,6 +24,61 @@ function toDateString(date: Date): string {
   return date.toISOString().split("T")[0]
 }
 
+function idKey(id: unknown): string {
+  return String(id)
+}
+
+type VehicleRow = {
+  id: number | string
+  vehicle_number: string | null
+  driver_name: string | null
+  vehicle_type: string | null
+}
+
+async function fetchAllVehicles(
+  supabase: Awaited<ReturnType<typeof createAdminClient>>,
+  vehiclesTable: string,
+): Promise<{ data: VehicleRow[] | null; error: { message: string } | null }> {
+  const pageSize = 1000
+  const rows: VehicleRow[] = []
+  let from = 0
+  let includeType = true
+
+  while (true) {
+    const { data, error } = await supabase
+      .schema("drivermgm")
+      .from(vehiclesTable)
+      .select(includeType ? "id, vehicle_number, driver_name, vehicle_type" : "id, vehicle_number, driver_name")
+      .order("id", { ascending: true })
+      .range(from, from + pageSize - 1)
+
+    if (error) {
+      if (includeType && /vehicle_type/i.test(error.message ?? "")) {
+        includeType = false
+        from = 0
+        rows.length = 0
+        continue
+      }
+      return { data: null, error }
+    }
+
+    const page = data ?? []
+    for (const row of page) {
+      rows.push({
+        id: row.id,
+        vehicle_number: row.vehicle_number ?? null,
+        driver_name: row.driver_name ?? null,
+        vehicle_type: includeType ? (row.vehicle_type ?? null) : null,
+      })
+    }
+
+    if (page.length < pageSize) break
+    from += pageSize
+  }
+
+  return { data: rows, error: null }
+}
+
 export async function GET(request: NextRequest) {
   // CRON_SECRET 검증 — Vercel Cron은 Authorization: Bearer <secret> 헤더를 보냅니다
   const cronSecret = process.env.CRON_SECRET
@@ -83,20 +138,18 @@ export async function GET(request: NextRequest) {
     }
 
     // 차량별로 가장 최신 기록만 남기기
-    const latestByVehicle = new Map<number, typeof records[0]>()
+    // vehicle_id가 숫자/문자로 섞여 들어와도 같은 차량으로 본다.
+    const latestByVehicle = new Map<string, (typeof records)[0]>()
     for (const record of records) {
-      if (!latestByVehicle.has(record.vehicle_id)) {
-        latestByVehicle.set(record.vehicle_id, record)
+      const key = idKey(record.vehicle_id)
+      if (!latestByVehicle.has(key)) {
+        latestByVehicle.set(key, record)
       }
     }
 
     // 차량 정보(번호, 기사명, 차량종류) 조회
-    const vehicleIds = Array.from(latestByVehicle.keys())
-    const { data: vehicles, error: vehiclesError } = await supabase
-      .schema("drivermgm")
-      .from(vehiclesTable)
-      .select("id, vehicle_number, driver_name, vehicle_type")
-      .in("id", vehicleIds)
+    // id 타입이 숫자/문자로 섞여도 차량번호가 빠지지 않도록 문자열 키로 맞춘다.
+    const { data: vehicles, error: vehiclesError } = await fetchAllVehicles(supabase, vehiclesTable)
 
     if (vehiclesError) {
       console.error(`[cron] Failed to fetch vehicles for ${code}:`, vehiclesError)
@@ -104,9 +157,15 @@ export async function GET(request: NextRequest) {
       continue
     }
 
-    const vehicleMap = new Map<number, { vehicle_number: string; driver_name: string | null; vehicle_type: string | null }>()
+    const vehicleMap = new Map<string, { vehicle_number: string; driver_name: string | null; vehicle_type: string | null }>()
     for (const v of vehicles ?? []) {
-      vehicleMap.set(v.id, { vehicle_number: v.vehicle_number, driver_name: v.driver_name, vehicle_type: v.vehicle_type })
+      const plate = typeof v.vehicle_number === "string" ? v.vehicle_number.trim() : ""
+      if (!plate) continue
+      vehicleMap.set(idKey(v.id), {
+        vehicle_number: plate,
+        driver_name: v.driver_name,
+        vehicle_type: v.vehicle_type,
+      })
     }
 
     // 차량 종류별 정기검사 임계값 조회
@@ -138,9 +197,15 @@ export async function GET(request: NextRequest) {
         continue
       }
 
+      // 삭제된 차량은 vehicles 테이블에 없으므로 알람을 보내지 않는다.
+      const vehicle = vehicleMap.get(idKey(vehicleId))
+      if (!vehicle) {
+        results[code].skipped++
+        continue
+      }
+
       // 차량 정보 및 차량 종류별 임계값 조회
-      const vehicle = vehicleMap.get(vehicleId)
-      const vehicleType = vehicle?.vehicle_type
+      const vehicleType = vehicle.vehicle_type
       const threshold = vehicleType ? thresholdMap.get(vehicleType) : null
       const daysWarning = threshold?.daysBlue ?? DEFAULT_DAYS_WARNING
       const daysDanger = threshold?.daysRed ?? DEFAULT_DAYS_DANGER
@@ -165,7 +230,7 @@ export async function GET(request: NextRequest) {
       try {
         await sendInspectionReminderEmail({
           to: recipients,
-          vehicleNumber: vehicle?.vehicle_number ?? `차량ID:${vehicleId}`,
+          vehicleNumber: vehicle.vehicle_number,
           driverName: vehicle?.driver_name ?? null,
           inspectionDate: record.inspection_date,
           daysSince,
